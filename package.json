@@ -1,0 +1,21 @@
+{
+  "name": "pi-margincue",
+  "version": "0.1.0",
+  "description": "Preview and steer choices in pi coding agent prompts",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/btj93/pi-margincue.git"
+  },
+  "homepage": "https://github.com/btj93/pi-margincue#readme",
+  "bugs": { "url": "https://github.com/btj93/pi-margincue/issues" },
+  "scripts": { "test": "bun test" },
+  "keywords": ["pi-package", "pi-extension", "margincue"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
