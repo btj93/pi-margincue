@@ -6,6 +6,7 @@ import type { Depth, Language, Mode, ProfileBundle, Scope } from './bundle'
 import type { CardKind, RowType } from './card'
 import type { ProfileChapter } from './chapters'
 import type { Mention, Vocabulary } from './grounding'
+import type { ProjectLens } from './project'
 import type { DecisionView, StateChange, StateCue, StateLoad } from './state'
 
 export type Origin = 'type' | 'paste' | 'history' | 'fill' | 'open' | 'restore'
@@ -91,6 +92,8 @@ export type Event =
   | { type: 'endAmendment'; now: number }
   /** The project's names, collected by the host; null when there is no index. */
   | { type: 'vocabulary'; vocab: Vocabulary | null }
+  | { type: 'externalIndex'; map: string; lenses: ProjectLens[] }
+  | { type: 'externalMatch'; text: string; mentions: Mention[]; folders: { dir: string; files: string[] }[] }
   /** Options the person picked before, per row key, with how often. */
   | { type: 'learned'; picks: Record<string, { label: string; count: number }> }
   | { type: 'cardRead'; now: number }

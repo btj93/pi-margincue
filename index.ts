@@ -8,15 +8,13 @@ import { dirname } from 'node:path'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import { isKeyRelease, isKittyProtocolActive, matchesKey, parseKey, visibleWidth } from '@earendil-works/pi-tui'
-import { ASSETS } from './assets'
-import { createBridge } from './bridge'
+import type { createBridge } from './bridge'
+import type { Assets } from './core/index'
 import type { View } from './core/index'
-import { joinList } from './core/card'
-import { contextBlock, lastExchange } from './context'
+import { createContextCache } from './context-cache'
 import { learnedPath, loadLearned, saveLearned } from './learned'
 import { selectReader } from './model'
-import { SettingsPanel } from './panel'
-import { collectVocabulary } from './repo-index'
+import type { NamesWorker } from './names'
 import type { Settings } from './settings'
 import { DEFAULTS, keyLabel, loadSettings, saveSettings, settingsPath } from './settings'
 import type { KeyAction } from './settings'
@@ -25,7 +23,7 @@ import { MarginWidget } from './widget'
 
 const WIDGET = 'margincue'
 const TIMEOUT_MS = 8000
-const PROFILES = Object.keys(ASSETS.profiles)
+const PROFILES = ['general', 'ml-research', 'product', 'system-design']
 /** The project's names are collected again after a turn, at most this often. */
 const REINDEX_MS = 45000
 
@@ -52,11 +50,18 @@ const textOf = (content: { type: string; text?: string }[]): string =>
 export default function (pi: ExtensionAPI) {
   let ctx: ExtensionContext | null = null
   let bridge: ReturnType<typeof createBridge> | null = null
+  let assets: Assets | null = null
+  let joinList: (items: string[]) => string = () => ''
+  let NamesWorkerClass: typeof NamesWorker | null = null
+  let initializing: Promise<ReturnType<typeof createBridge> | null> | null = null
+  let generation = 0
   let settings: Settings = { ...DEFAULTS }
   let promptOpen = false
+  let cachedContext = createContextCache()
   let unlisten: (() => void) | null = null
   /** The draft the last Enter read; the next Enter sends it. */
   let enterRead: string | null = null
+  let enterPending = false
   /** A turn is running: Enter then sends a follow-up as it always does. */
   let turnActive = false
   /** The quiet-mode card is open: keys.card opened it, and a new draft closes it again. */
@@ -72,28 +77,16 @@ export default function (pi: ExtensionAPI) {
   let lastText = ''
   /** The follow-up prompt MarginCue last wrote into the editor; a later one may replace it. */
   let lastFill: string | null = null
-  let indexing = false
+  let names: NamesWorker | null = null
   let indexedAt = -Infinity
   /** The key whose press was consumed, so its release is consumed too. */
   let swallowed: string | null = null
 
-  /** The project's names, collected in the background: at start, then after turns, at most every REINDEX_MS. */
-  async function reindex(force: boolean): Promise<void> {
-    const owner = bridge
-    if (!ctx || !owner || indexing || !live() || !settings.refs) return
+  function reindex(force: boolean): void {
+    if (!ctx || !bridge || !names || !live() || !settings.refs) return
     if (!force && performance.now() - indexedAt < REINDEX_MS) return
-    indexing = true
-    try {
-      const vocab = await collectVocabulary(ctx.cwd)
-      // A session replaced while indexing has its own bridge and index.
-      if (owner !== bridge) return
-      indexedAt = performance.now()
-      bridge.vocabulary(vocab)
-    } catch {
-      // No index: the card still reads the draft, without names from the code.
-    } finally {
-      indexing = false
-    }
+    indexedAt = performance.now()
+    names.index(ctx.cwd)
   }
 
   /** o in the card, or a click on "your own": a box for the person's own answer to a draft row. */
@@ -273,7 +266,30 @@ export default function (pi: ExtensionAPI) {
   }
 
   function onPress(data: string): { consume: true } | undefined {
-    if (!live() || !ctx || promptOpen) return undefined
+    if (!ctx || settings.mode === 'off' || promptOpen) return undefined
+    if (!bridge) {
+      const warmup = initializing
+      if (!warmup) return undefined
+      if (pressed(data, 'read')) {
+        void warmup.then((ready) => { if (ready && ready === bridge && live()) ready.readNow() })
+        return { consume: true }
+      }
+      const text = ctx.ui.getEditorText()
+      if (settings.mode === 'enter' && !turnActive && matchesKey(data, 'enter') &&
+        !text.trim().startsWith('/') && text.trim().split(/\s+/).length >= 6) {
+        if (!enterPending) {
+          const epoch = generation
+          enterPending = true
+          void warmup.then((ready) => {
+            if (epoch !== generation) return
+            enterPending = false
+            if (ready && ctx?.ui.getEditorText() === text && settings.mode === 'enter') onPress(data)
+          })
+        }
+        return { consume: true }
+      }
+      return undefined
+    }
     if (pressed(data, 'read')) {
       bridge?.readNow()
       return { consume: true }
@@ -291,7 +307,20 @@ export default function (pi: ExtensionAPI) {
     // the person typed waits for the reading.
     if (matchesKey(data, 'enter') && settings.mode === 'enter' && !turnActive && text.trim() !== '' && !text.trim().startsWith('/') && text !== lastFill) {
       // Read at the first Enter, and send at the next one. While the reading is still coming, Enter waits.
+      if (enterPending) return { consume: true }
       if (enterRead === text) return bridge?.reading() ? { consume: true } : undefined
+      if (names && settings.refs && text.trim().split(/\s+/).length >= 6) {
+        const owner = bridge
+        owner?.draft(text)
+        enterPending = true
+        void names.ensure(text).then((matched) => {
+          enterPending = false
+          if (owner !== bridge || !ctx || ctx.ui.getEditorText() !== text || settings.mode !== 'enter') return
+          if (!matched) owner?.externalMatch(text, [], [])
+          if (owner?.enter(text)) enterRead = text
+        })
+        return { consume: true }
+      }
       if (bridge?.enter(text)) {
         enterRead = text
         return { consume: true }
@@ -305,8 +334,9 @@ export default function (pi: ExtensionAPI) {
         if (now !== lastText) {
           lastText = now
           expanded = false
+          bridge?.draft(now)
+          names?.schedule(now)
         }
-        bridge?.draft(now)
       }, 0)
     }
     return undefined
@@ -357,6 +387,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Change MarginCue settings',
     handler: async (_args, c) => {
       if (c.mode !== 'tui') return c.ui.notify('/margincue needs the interactive terminal', 'error')
+      const { SettingsPanel } = await import('./panel')
       const models = {
         scoped: c.scopedModels.map(({ model }) => `${model.provider}/${model.id}`),
         all: c.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`),
@@ -365,9 +396,16 @@ export default function (pi: ExtensionAPI) {
         saveSettings(settingsPath(getAgentDir()), next)
         settings = next
         bridge?.configure(toConfig(next))
-        // Names on: index now. Names off: drop the index, so no name rows appear.
-        if (next.refs) void reindex(true)
-        else bridge?.vocabulary(null)
+        startWarmup()
+        // Run a worker only while the feature is enabled.
+        if (!next.refs || next.mode === 'off') {
+          names?.dispose()
+          names = null
+          bridge?.vocabulary(null)
+        } else if (bridge && NamesWorkerClass) {
+          if (!names) names = makeNames(NamesWorkerClass)
+          reindex(true)
+        }
         c.ui.notify('MarginCue settings saved', 'info')
       }, done, models), {
         overlay: true,
@@ -378,67 +416,130 @@ export default function (pi: ExtensionAPI) {
     },
   })
 
+  function makeNames(WorkerClass: typeof NamesWorker): NamesWorker {
+    return new WorkerClass(
+      (map, lenses) => bridge?.externalIndex(map, lenses),
+      (text, mentions, folders) => bridge?.externalMatch(text, mentions, folders),
+    )
+  }
+
+  function startWarmup(): void {
+    if (!ctx || settings.mode === 'off' || bridge || initializing) return
+    const owner = ctx
+    const epoch = generation
+    const canLoad = () => ctx === owner && generation === epoch && settings.mode !== 'off'
+    const loading = (async () => {
+      // Register the shared warm-up now, then let Pi finish its startup hook before loading modules.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      if (!canLoad()) return null
+      const [assetModule, bridgeModule, cardModule, workerModule] = await Promise.all([
+        import('./assets'), import('./bridge'), import('./core/card'), import('./names'),
+      ])
+      if (!canLoad()) return null
+      assets = assetModule.ASSETS
+      joinList = cardModule.joinList
+      NamesWorkerClass = workerModule.NamesWorker
+      bridge = bridgeModule.createBridge(assets, {
+        now: () => performance.now(),
+        setTimer: (ms, fire) => {
+          const timer = setTimeout(fire, ms)
+          return () => clearTimeout(timer)
+        },
+        show: paint,
+        amend: (text) => {
+          // Only a running turn can take it: while idle, steer would start a new turn.
+          if (ctx && !ctx.isIdle()) pi.sendUserMessage(text, { deliverAs: 'steer' })
+        },
+        // Effects arrive while the core is still handling an event: act on them once it is done.
+        fill: (text, replaces) => queueMicrotask(() => {
+          if (!ctx) return
+          const box = ctx.ui.getEditorText()
+          // Never overwrite what the person is writing; only an empty box or an earlier fill.
+          if (box !== '' && box !== replaces && box !== lastFill) return
+          if (text === '' && box === '') return
+          lastFill = text || null
+          ctx.ui.setEditorText(text)
+          lastText = text
+          bridge?.draft(text)
+        }),
+        learn: (key, label) => queueMicrotask(async () => {
+          // A typed answer has no listed option to count.
+          if (!ctx || !label.trim()) return
+          const owner = bridge
+          try {
+            const picks = await saveLearned(learnedPath(getAgentDir()), ctx.cwd, key, label)
+            if (bridge === owner) bridge?.learned(picks)
+          } catch {
+            // A pick that cannot be counted is still sent.
+          }
+        }),
+        complete: async ({ system, prompt, maxTokens, signal }) => {
+          const model = ctx ? pickModel(ctx) : undefined
+          if (!ctx || !model) return null
+          // The previous exchange goes last in the system text, so the fixed part before it stays cached.
+          const session = ctx.sessionManager
+          const context = settings.context
+            ? cachedContext(session.getLeafId(), () => session.getBranch())
+            : null
+          const full = context ? [...system, context] : system
+          const message = await ctx.modelRegistry.complete(
+            model,
+            { systemPrompt: full.join('\n\n'), messages: [{ role: 'user', content: prompt, timestamp: Date.now() }] },
+            { signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]), maxTokens },
+          )
+          const text = textOf(message.content)
+          // Provider failures can arrive as an assistant message instead of throwing.
+          if (message.stopReason === 'error' || message.stopReason === 'aborted' || !text.trim()) return null
+          return text
+        },
+      }, toConfig(settings))
+      bridge.config()
+      bridge.learned(loadLearned(learnedPath(getAgentDir()), owner.cwd))
+      names?.dispose()
+      names = settings.refs ? makeNames(workerModule.NamesWorker) : null
+      indexedAt = -Infinity
+      reindex(true)
+      // The editor may have changed while modules were loading; replay the current draft once.
+      const draft = owner.hasUI ? owner.ui.getEditorText() : ''
+      if (draft) {
+        lastText = draft
+        bridge.draft(draft)
+        names?.schedule(draft)
+      }
+      if (turnActive) bridge.turnStart()
+      return bridge
+    })().catch((error: unknown) => {
+      if (canLoad()) owner.ui.notify(`MarginCue could not start: ${error}`, 'error')
+      return null
+    }).finally(() => {
+      if (initializing === loading) initializing = null
+    })
+    initializing = loading
+  }
+
   pi.on('session_start', (_event, c) => {
+    generation++
     ctx = c
+    enterRead = null
+    enterPending = false
+    turnActive = false
+    turnOpen = false
+    expanded = false
+    inCard = false
+    lastView = null
+    lastText = ''
+    lastFill = null
+    promptOpen = false
+    cachedContext = createContextCache()
     settings = loadSettings(settingsPath(getAgentDir()), PROFILES)
     bridge?.dispose()
-    bridge = createBridge(ASSETS, {
-      now: () => performance.now(),
-      setTimer: (ms, fire) => {
-        const timer = setTimeout(fire, ms)
-        return () => clearTimeout(timer)
-      },
-      show: paint,
-      amend: (text) => {
-        // Only a running turn can take it: while idle, steer would start a new turn.
-        if (ctx && !ctx.isIdle()) pi.sendUserMessage(text, { deliverAs: 'steer' })
-      },
-      // Effects arrive while the core is still handling an event: act on them once it is done.
-      fill: (text, replaces) => queueMicrotask(() => {
-        if (!ctx) return
-        const box = ctx.ui.getEditorText()
-        // Never overwrite what the person is writing; only an empty box or an earlier fill.
-        if (box !== '' && box !== replaces && box !== lastFill) return
-        if (text === '' && box === '') return
-        lastFill = text || null
-        ctx.ui.setEditorText(text)
-        lastText = text
-        bridge?.draft(text)
-      }),
-      learn: (key, label) => queueMicrotask(async () => {
-        // A typed answer has no listed option to count.
-        if (!ctx || !label.trim()) return
-        const owner = bridge
-        try {
-          const picks = await saveLearned(learnedPath(getAgentDir()), ctx.cwd, key, label)
-          if (bridge === owner) bridge?.learned(picks)
-        } catch {
-          // A pick that cannot be counted is still sent.
-        }
-      }),
-      complete: async ({ system, prompt, maxTokens, signal }) => {
-        const model = ctx ? pickModel(ctx) : undefined
-        if (!ctx || !model) return null
-        // The previous exchange goes last in the system text, so the fixed part before it stays cached.
-        const prev = settings.context ? lastExchange(ctx.sessionManager.getBranch() as never) : null
-        const full = prev ? [...system, contextBlock(prev)] : system
-        const message = await ctx.modelRegistry.complete(
-          model,
-          { systemPrompt: full.join('\n\n'), messages: [{ role: 'user', content: prompt, timestamp: Date.now() }] },
-          { signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]), maxTokens },
-        )
-        const text = textOf(message.content)
-        // Provider failures can arrive as an assistant message instead of throwing.
-        if (message.stopReason === 'error' || message.stopReason === 'aborted' || !text.trim()) return null
-        return text
-      },
-    }, toConfig(settings))
-    bridge.config()
-    bridge.learned(loadLearned(learnedPath(getAgentDir()), c.cwd))
-    indexedAt = -Infinity
-    void reindex(true)
+    bridge = null
+    names?.dispose()
+    names = null
+    initializing = null
     unlisten?.()
     unlisten = c.ui.onTerminalInput(onKey)
+    startWarmup()
   })
 
   pi.on('ui_prompt_start', () => {
@@ -449,16 +550,27 @@ export default function (pi: ExtensionAPI) {
   })
 
   // The agent learns to mark its own choices, so the person can see them on the receipt.
-  pi.on('before_agent_start', (event, c) => {
-    if (!c.hasUI || !live() || !ASSETS.blanksProtocol) return
+  pi.on('before_agent_start', async (event, c) => {
+    if (!c.hasUI || settings.mode === 'off') return
+    const owner = bridge ?? await initializing
+    if (!owner || owner !== bridge || !live() || !assets?.blanksProtocol) return
     const options = event.systemPromptOptions
-    options.sections = { ...options.sections, margincue_blanks: ASSETS.blanksProtocol }
+    options.sections = { ...options.sections, margincue_blanks: assets.blanksProtocol }
   })
 
   // Enter sends the draft: the core attaches picks and open choices, and the text the agent gets changes.
-  pi.on('input', (event) => {
-    if (!bridge || !live() || event.source === 'extension') return
-    const sent = bridge.submit(event.text, event.streamingBehavior === undefined)
+  pi.on('input', async (event) => {
+    if (settings.mode === 'off' || event.source === 'extension') return
+    const owner = bridge ?? await initializing
+    if (!owner || owner !== bridge || !live()) return
+    // Ensure late name results cannot be attached to a different prompt.
+    if (names && settings.refs) {
+      owner.draft(event.text)
+      const matched = await names.ensure(event.text)
+      if (owner !== bridge) return
+      if (!matched) owner.externalMatch(event.text, [], [])
+    }
+    const sent = owner.submit(event.text, event.streamingBehavior === undefined)
     enterRead = null
     lastText = ''
     lastFill = null
@@ -496,8 +608,12 @@ export default function (pi: ExtensionAPI) {
   })
 
   pi.on('session_shutdown', () => {
+    generation++
+    initializing = null
     unlisten?.()
     unlisten = null
+    names?.dispose()
+    names = null
     bridge?.dispose()
     bridge = null
     ctx = null

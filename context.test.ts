@@ -29,3 +29,15 @@ test('long text is cut: the prompt keeps its start, the reply its end', () => {
   expect(block).not.toContain('START')
   expect(block).toContain('[…]')
 })
+
+test('context cache reads the branch once per leaf and refreshes on branch changes', async () => {
+  const { createContextCache } = await import('./context-cache')
+  const cache = createContextCache()
+  let calls = 0
+  const branch = () => { calls++; return [msg('user', 'go'), msg('assistant', 'done')] }
+  expect(cache('one', branch)).toContain('done')
+  expect(cache('one', branch)).toContain('done')
+  expect(calls).toBe(1)
+  cache('two', branch)
+  expect(calls).toBe(2)
+})
