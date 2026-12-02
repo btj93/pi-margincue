@@ -1,11 +1,13 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { NamesWorker } from './names'
 
 test('indexes in worker, matches latest draft and discards earlier edits', async () => {
   const root = mkdtempSync(join(tmpdir(), 'mc-names-'))
+  execFileSync('git', ['init', '-q', root])
   writeFileSync(join(root, 'user.ts'), 'export function getUserProfile() {}\n')
   let worker: NamesWorker
   const result = new Promise<{ text: string; mentions: { phrase: string; near: { name: string }[] }[] }>((resolve, reject) => {
@@ -26,6 +28,7 @@ test('indexes in worker, matches latest draft and discards earlier edits', async
     expect(match.mentions.find((item) => item.phrase === 'fetchUserProfile')?.near.map((item) => item.name)).toContain('getUserProfile')
   } finally {
     worker!.dispose()
+    rmSync(root, { recursive: true, force: true })
   }
 }, 15000)
 
