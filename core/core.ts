@@ -231,6 +231,7 @@ export class Core {
   private readonly sketchCache = new Lru<ParsedSketch | null>(16)
   private lastCardAt: number | null = null
   private index: GroundIndex | null = null
+  private externalIndex: { map: string; folders: { dir: string; files: string[] }[]; text: string } | null = null
   private mentions: Mention[] = []
   /** Profiles the project calls for, read from its files when it is indexed. */
   private projectLenses: ProjectLens[] = []
@@ -363,9 +364,23 @@ export class Core {
         }
         break
       case 'vocabulary':
+        this.externalIndex = null
         this.index = event.vocab ? indexVocabulary(event.vocab) : null
         this.projectLenses = event.vocab ? detectLenses(event.vocab, this.prefer) : []
         if (this.sheetEnabled !== undefined && !this.turnRunning) this.onCardDraft(this.text)
+        break
+      case 'externalIndex':
+        this.index = null
+        this.externalIndex = { map: event.map, folders: [], text: '' }
+        this.projectLenses = event.lenses
+        break
+      case 'externalMatch':
+        if (this.externalIndex && event.text === this.text) {
+          this.externalIndex.text = event.text
+          this.externalIndex.folders = event.folders
+          this.mentions = event.mentions
+          if (this.card?.stage === 'draft') this.syncRepoRows()
+        }
         break
       case 'learned':
         this.learned = { ...event.picks }
@@ -1147,7 +1162,8 @@ export class Core {
       return
     }
     const eligible = this.enabled && this.sheetEnabled === true && this.cardText(text)
-    this.mentions = eligible ? ground(text, this.index) : []
+    this.mentions = eligible && !this.externalIndex ? ground(text, this.index) :
+      eligible && this.externalIndex?.text === text ? this.mentions : []
     if (!eligible) {
       // During a turn an empty (or too short) box gives the place back to the agent's choices.
       if (card !== this.turnCard || !this.turnRunning) this.setAside()
@@ -1158,7 +1174,8 @@ export class Core {
       this.setAside()
       this.card = this.newCard('draft')
     }
-    this.syncRepoRows()
+    // Keep prior selections visible while the worker is matching this edit; the matching result reconciles them.
+    if (!this.externalIndex || this.externalIndex.text === text) this.syncRepoRows()
   }
 
   /** The draft's names with what the person settled: a missing name picked as one of the code's is found. */
@@ -1244,7 +1261,8 @@ export class Core {
       .replace('{language}', english ? 'in English, even when the draft is not' : "in the draft's language")
       .replace('{max_option_chars}', String(CARD_OPTION_TARGET))]
     if (this.userLine) system.push(`About the developer: ${this.userLine}`)
-    if (this.index?.vocab.map) system.push(`Repository outline (folders with code, most files first):\n${this.index.vocab.map}`)
+    const map = this.externalIndex?.map ?? this.index?.vocab.map
+    if (map) system.push(`Repository outline (folders with code, most files first):\n${map}`)
     const lenses = this.lensBlocks()
     // The project's profiles are the same for every prompt in it: they sit with the cached system text.
     if (lenses.project) system.push(lenses.project)
@@ -1257,7 +1275,7 @@ export class Core {
     if (several.length) lines.push(`In several files, which one is asked about separately (no row for this): ${several.map((m) => `${m.phrase} (${m.places!.join(', ')})`).join('; ')}`)
     const missing = this.mentions.filter((m) => m.status === 'missing')
     if (missing.length) lines.push(`Not found in the code, asked about separately (no row for these): ${missing.map((m) => `"${m.phrase}"`).join(', ')}`)
-    const folders = this.index ? relatedFolders(this.text, this.index) : []
+    const folders = this.externalIndex?.text === this.text ? this.externalIndex.folders : this.index ? relatedFolders(this.text, this.index) : []
     if (folders.length) lines.push(`Folders that may already do part of this: ${folders.map((f) => `${f.dir}/ (${f.files.join(', ')})`).join('; ')}`)
     const settled = [
       ...this.decisions(false).map(decisionLine),

@@ -5,6 +5,8 @@ import { parseBlanks } from './core/card'
 import { createCore, diffSplice } from './core/index'
 import type { Assets, Effect, Event, View } from './core/index'
 import type { Vocabulary } from './core/grounding'
+import type { ProjectLens } from './core/project'
+import type { Mention } from './core/grounding'
 
 export type BridgeIO = {
   now(): number
@@ -185,6 +187,12 @@ export function createBridge(assets: Assets, io: BridgeIO, initial: Config) {
     /** The project's names, or null when there is no index. */
     vocabulary(vocab: Vocabulary | null): void {
       run({ type: 'vocabulary', vocab })
+    },
+    externalIndex(map: string, lenses: ProjectLens[]): void {
+      run({ type: 'externalIndex', map, lenses })
+    },
+    externalMatch(text: string, mentions: Mention[], folders: { dir: string; files: string[] }[]): void {
+      run({ type: 'externalMatch', text, mentions, folders })
     },
     /** The turn is over: the receipt is built from the choices it marked. */
     turnEnd(): void {

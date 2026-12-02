@@ -99,7 +99,7 @@ An option you pick twice in a row for the same choice becomes that choice's defa
 
 ## Contributing
 
-Bug reports and pull requests are welcome. To run the tests from a checkout, install [Bun](https://bun.sh/) and run `bun test`. Please describe the Pi version and steps to reproduce UI issues. Do not include private prompts, credentials, or trace files in reports.
+Bug reports and pull requests are welcome. To run the tests from a checkout, install [Bun](https://bun.sh/) and run `bun test`. After changing `names-worker.ts`, `repo-index.ts`, `core/grounding.ts`, or `core/project.ts`, run `bun run build:worker` and include the generated `names-worker.mjs`. Run `bun run bench/performance.ts` for local synthetic performance measurements. Please describe the Pi version and steps to reproduce UI issues. Do not include private prompts, credentials, or trace files in reports.
 
 ## Credits
 

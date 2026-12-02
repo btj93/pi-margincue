@@ -402,3 +402,38 @@ test('malformed reader output shows an error and can be retried', async () => {
   await h.flush()
   expect(h.views.at(-1)!.card?.read).toContain('export button')
 })
+
+test('worker name results apply only to the current draft', async () => {
+  const { buildVocabulary, indexVocabulary, ground } = await import('./core/grounding')
+  const h = harness('key')
+  h.bridge.config()
+  h.bridge.externalIndex('', [])
+  const vocab = buildVocabulary({ files: ['src/user.ts'], declarations: 'src/user.ts:1:export function getUserProfile', names: '' })
+  const old = 'Add a retry around `fetchUserProfile` in the client code please.'
+  const next = 'Add a retry around the server request without changing anything else.'
+  h.bridge.draft(old)
+  h.bridge.draft(next)
+  h.bridge.externalMatch(old, ground(old, indexVocabulary(vocab)), [])
+  expect(h.views.at(-1)?.card?.rows.some((row) => row.origin === 'repo') ?? false).toBe(false)
+  h.bridge.draft(old)
+  h.bridge.externalMatch(old, ground(old, indexVocabulary(vocab)), [])
+  expect(h.views.at(-1)?.card?.rows.some((row) => row.options.includes('getUserProfile'))).toBe(true)
+})
+
+test('a repository choice survives an edit while worker matching is pending', async () => {
+  const { buildVocabulary, indexVocabulary, ground } = await import('./core/grounding')
+  const h = harness('key')
+  const old = 'Add a retry around `fetchUserProfile` in the client code please.'
+  const next = `${old} Keep the public API.`
+  const index = indexVocabulary(buildVocabulary({ files: ['src/user.ts'], declarations: 'src/user.ts:1:export function getUserProfile', names: '' }))
+  h.bridge.config()
+  h.bridge.externalIndex('', [])
+  h.bridge.draft(old)
+  h.bridge.externalMatch(old, ground(old, index), [])
+  const row = h.views.at(-1)!.card!.rows.find((entry) => entry.origin === 'repo')!
+  h.bridge.choose(row.id, 0)
+  h.bridge.draft(next)
+  expect(h.views.at(-1)!.card!.rows.find((entry) => entry.id === row.id)?.chosen).toBe(true)
+  h.bridge.externalMatch(next, ground(next, index), [])
+  expect(h.views.at(-1)!.card!.rows.find((entry) => entry.id === row.id)?.chosen).toBe(true)
+})

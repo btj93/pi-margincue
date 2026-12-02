@@ -9,7 +9,10 @@
   },
   "homepage": "https://github.com/btj93/pi-margincue#readme",
   "bugs": { "url": "https://github.com/btj93/pi-margincue/issues" },
-  "scripts": { "test": "bun test" },
+  "scripts": {
+    "build:worker": "bun build names-worker.ts --target=node --format=esm --outfile names-worker.mjs",
+    "test": "bun test"
+  },
   "keywords": ["pi-package", "pi-extension", "margincue"],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

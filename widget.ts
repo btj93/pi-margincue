@@ -97,17 +97,24 @@ export function layout(lines: Line[], width: number, measure: Measure = (s) => s
 
 export class MarginWidget implements Component {
   private hits: Hit[] = []
+  private cachedWidth: number | undefined
+  private cachedRows: readonly string[] | undefined
 
   constructor(private readonly lines: Line[], private readonly measure?: Measure) {}
 
   render(width: number): readonly string[] {
+    if (this.cachedRows && this.cachedWidth === width) return this.cachedRows
     const laid = layout(this.lines, width, this.measure)
     this.hits = laid.hits
+    this.cachedWidth = width
+    this.cachedRows = laid.rows
     return laid.rows
   }
 
-  // The lines are rebuilt on each paint, and laid out on each render, so there is no cache to drop.
-  invalidate(): void {}
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedRows = undefined
+  }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (event.type !== 'click' || event.button !== 'left') return undefined

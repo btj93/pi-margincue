@@ -61,3 +61,18 @@ test('clicks off a span, other buttons and other event types are not taken', () 
   expect(widget.handleMouse(click(0, 0, { type: 'press' }))).toBeUndefined()
   expect(count).toBe(0)
 })
+
+test('layout is reused until width changes or the component is invalidated', () => {
+  let calls = 0
+  const widget = new MarginWidget([{ indent: 2, parts: [{ text: 'a model choice' }] }], (text) => { calls++; return text.length })
+  const first = widget.render(80)
+  const measured = calls
+  expect(widget.render(80)).toBe(first)
+  expect(calls).toBe(measured)
+  widget.render(40)
+  expect(calls).toBeGreaterThan(measured)
+  const before = calls
+  widget.invalidate()
+  widget.render(40)
+  expect(calls).toBeGreaterThan(before)
+})
