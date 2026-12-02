@@ -54,7 +54,6 @@ export default function (pi: ExtensionAPI) {
   let joinList: (items: string[]) => string = () => ''
   let NamesWorkerClass: typeof NamesWorker | null = null
   let initializing: Promise<ReturnType<typeof createBridge> | null> | null = null
-  let startupTimer: ReturnType<typeof setTimeout> | null = null
   let generation = 0
   let settings: Settings = { ...DEFAULTS }
   let promptOpen = false
@@ -269,8 +268,10 @@ export default function (pi: ExtensionAPI) {
   function onPress(data: string): { consume: true } | undefined {
     if (!ctx || settings.mode === 'off' || promptOpen) return undefined
     if (!bridge) {
+      const warmup = initializing
+      if (!warmup) return undefined
       if (pressed(data, 'read')) {
-        void ensureReady().then((ready) => ready?.readNow())
+        void warmup.then((ready) => { if (ready && ready === bridge && live()) ready.readNow() })
         return { consume: true }
       }
       const text = ctx.ui.getEditorText()
@@ -279,10 +280,10 @@ export default function (pi: ExtensionAPI) {
         if (!enterPending) {
           const epoch = generation
           enterPending = true
-          void ensureReady().then(() => {
+          void warmup.then((ready) => {
             if (epoch !== generation) return
             enterPending = false
-            if (ctx?.ui.getEditorText() === text && settings.mode === 'enter') onPress(data)
+            if (ready && ctx?.ui.getEditorText() === text && settings.mode === 'enter') onPress(data)
           })
         }
         return { consume: true }
@@ -395,7 +396,7 @@ export default function (pi: ExtensionAPI) {
         saveSettings(settingsPath(getAgentDir()), next)
         settings = next
         bridge?.configure(toConfig(next))
-        if (next.mode !== 'off' && !bridge) void ensureReady()
+        startWarmup()
         // Run a worker only while the feature is enabled.
         if (!next.refs || next.mode === 'off') {
           names?.dispose()
@@ -422,17 +423,19 @@ export default function (pi: ExtensionAPI) {
     )
   }
 
-  async function ensureReady(): Promise<ReturnType<typeof createBridge> | null> {
-    if (!ctx || settings.mode === 'off') return null
-    if (bridge) return bridge
-    if (initializing) return initializing
+  function startWarmup(): void {
+    if (!ctx || settings.mode === 'off' || bridge || initializing) return
     const owner = ctx
     const epoch = generation
+    const canLoad = () => ctx === owner && generation === epoch && settings.mode !== 'off'
     const loading = (async () => {
+      // Register the shared warm-up now, then let Pi finish its startup hook before loading modules.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      if (!canLoad()) return null
       const [assetModule, bridgeModule, cardModule, workerModule] = await Promise.all([
         import('./assets'), import('./bridge'), import('./core/card'), import('./names'),
       ])
-      if (ctx !== owner || generation !== epoch || settings.mode === 'off') return null
+      if (!canLoad()) return null
       assets = assetModule.ASSETS
       joinList = cardModule.joinList
       NamesWorkerClass = workerModule.NamesWorker
@@ -505,16 +508,13 @@ export default function (pi: ExtensionAPI) {
       }
       if (turnActive) bridge.turnStart()
       return bridge
-    })()
-    initializing = loading
-    try {
-      return await loading
-    } catch (error) {
-      if (ctx === owner && generation === epoch) owner.ui.notify(`MarginCue could not start: ${error}`, 'error')
+    })().catch((error: unknown) => {
+      if (canLoad()) owner.ui.notify(`MarginCue could not start: ${error}`, 'error')
       return null
-    } finally {
+    }).finally(() => {
       if (initializing === loading) initializing = null
-    }
+    })
+    initializing = loading
   }
 
   pi.on('session_start', (_event, c) => {
@@ -539,11 +539,7 @@ export default function (pi: ExtensionAPI) {
     initializing = null
     unlisten?.()
     unlisten = c.ui.onTerminalInput(onKey)
-    if (startupTimer) clearTimeout(startupTimer)
-    if (settings.mode !== 'off') startupTimer = setTimeout(() => {
-      startupTimer = null
-      void ensureReady()
-    }, 0)
+    startWarmup()
   })
 
   pi.on('ui_prompt_start', () => {
@@ -556,8 +552,8 @@ export default function (pi: ExtensionAPI) {
   // The agent learns to mark its own choices, so the person can see them on the receipt.
   pi.on('before_agent_start', async (event, c) => {
     if (!c.hasUI || settings.mode === 'off') return
-    await ensureReady()
-    if (!live() || !assets?.blanksProtocol) return
+    const owner = bridge ?? await initializing
+    if (!owner || owner !== bridge || !live() || !assets?.blanksProtocol) return
     const options = event.systemPromptOptions
     options.sections = { ...options.sections, margincue_blanks: assets.blanksProtocol }
   })
@@ -565,8 +561,8 @@ export default function (pi: ExtensionAPI) {
   // Enter sends the draft: the core attaches picks and open choices, and the text the agent gets changes.
   pi.on('input', async (event) => {
     if (settings.mode === 'off' || event.source === 'extension') return
-    const owner = await ensureReady()
-    if (!owner || owner !== bridge) return
+    const owner = bridge ?? await initializing
+    if (!owner || owner !== bridge || !live()) return
     // Ensure late name results cannot be attached to a different prompt.
     if (names && settings.refs) {
       owner.draft(event.text)
@@ -613,8 +609,6 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('session_shutdown', () => {
     generation++
-    if (startupTimer) clearTimeout(startupTimer)
-    startupTimer = null
     initializing = null
     unlisten?.()
     unlisten = null

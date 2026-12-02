@@ -1,4 +1,4 @@
-import { expect, mock, test } from 'bun:test'
+import { expect, mock, spyOn, test } from 'bun:test'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -71,6 +71,38 @@ test('an immediate submission initializes before it is processed', async () => {
   await h.fire('input', { text, source: 'interactive' })
   expect(h.widget()).toContain('MarginCue')
   await h.fire('session_shutdown')
+})
+
+test('early input waits for the scheduled warm-up to start', async () => {
+  const h = setup('enter')
+  const text = 'Add an export button for the report please.'
+  h.setDraft(text)
+  let releaseWarmup: (() => void) | undefined
+  const setTimer = globalThis.setTimeout
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
+    if (delay !== 0) return setTimer(callback, delay, ...args)
+    releaseWarmup = () => callback(...args)
+    return setTimer(() => {}, 0)
+  })
+  try {
+    await h.fire('session_start')
+  } finally {
+    timer.mockRestore()
+  }
+
+  let submitted = false
+  const submission = h.fire('input', { text, source: 'interactive' }).then(() => { submitted = true })
+  try {
+    expect(releaseWarmup).toBeDefined()
+    await wait(50)
+    expect(submitted).toBe(false)
+    expect(h.widget()).toBe('')
+  } finally {
+    releaseWarmup?.()
+    await submission
+    await h.fire('session_shutdown')
+  }
+  expect(submitted).toBe(true)
 })
 
 test('a prompt starting immediately gets the marking protocol', async () => {
